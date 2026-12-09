@@ -20,6 +20,10 @@ This tool supplements and corrects BERT-classified substance columns:
      BERT-only records whose cause text contains an MDMA term (the regex
      classifier correctly routes these to Others).
 
+  3. Heroin–morphine correction: in heroin deaths, morphine written as the
+     heroin metabolite ("HEROIN/MORPHINE", "MORPHINE (HEROIN)") no longer sets
+     Prescription.opioids unless the text marks it as pharmaceutical.
+
 MODES
 -----
   apply   Read --input CSV, apply corrections, write --output CSV.
@@ -478,6 +482,20 @@ GENERAL_OPIOID_PATTERNS = [
 # Pattern for detecting MDMA in cause-of-death text (used for Meth FP correction)
 MDMA_PAT = re.compile(r"methylenedioxy|(?<!\w)mdma(?!\w)|ecstasy", re.IGNORECASE)
 
+# Heroin–morphine correction.  The DME writes heroin deaths as "HEROIN/MORPHINE",
+# "MORPHINE (HEROIN)", "HEROIN-MORPHINE" or "MORPHINE INTOXICATION | HEROIN USE".
+# Morphine there is the heroin metabolite that toxicology measures, not a
+# separate prescription opioid, and counting it as Prescription.opioids
+# double-flagged 660 heroin deaths in the 2012-2025 study cohort.  In a heroin
+# death, morphine therefore does not count as prescription-opioid evidence
+# unless the text marks it as a pharmaceutical product.  Any other prescription
+# opioid (methadone, codeine, hydrocodone …) keeps the flag.
+PHARM_MORPHINE_PAT = re.compile(
+    r"ms ?contin|morphine sulfate|kadian|avinza|patch|pump|intrathecal|"
+    r"hospice|palliat|prescribed",
+    re.IGNORECASE,
+)
+
 
 # ---------------------------------------------------------------------------
 # Pattern building
@@ -630,6 +648,10 @@ def apply_corrections(df: pd.DataFrame, patterns: dict, verbose: bool = True) ->
     Stage 3 — Generic drug-death phrases:
         Set Any Drugs for broad phrases such as "drug use" or "multiple drug
         intoxication" without assigning a substance column.
+    Stage 4 — Heroin–morphine correction:
+        Zero out Prescription.opioids where Heroin=1, morphine is the only
+        prescription-opioid term in the text, and no pharmaceutical marker
+        appears (see PHARM_MORPHINE_PAT).
     """
     out = df.copy()
 
@@ -687,6 +709,24 @@ def apply_corrections(df: pd.DataFrame, patterns: dict, verbose: bool = True) ->
     out.loc[mdma_mask, "Methamphetamine"] = 0
     if verbose:
         print(f"\n  Methamphetamine: cleared {n_mdma} MDMA mis-labels")
+
+    # Stage 4: heroin–morphine correction (see PHARM_MORPHINE_PAT above).
+    rx_pat = patterns["Prescription.opioids"]
+
+    def _rx_terms(t: str) -> set:
+        return {m.group().lower() for m in rx_pat.finditer(t)}
+
+    rx_terms = all_text.apply(_rx_terms)
+    hm_mask = (
+        (out["Heroin"].values == 1) &
+        (out["Prescription.opioids"].values == 1) &
+        rx_terms.apply(lambda s: s == {"morphine"}).values &
+        ~all_text.apply(lambda t: bool(PHARM_MORPHINE_PAT.search(t))).values
+    )
+    n_hm = int(hm_mask.sum())
+    out.loc[hm_mask, "Prescription.opioids"] = 0
+    if verbose:
+        print(f"  Prescription.opioids: cleared {n_hm} heroin-morphine double flags")
 
     # Recompute derived columns
     subst = out[SUBSTANCE_COLS].fillna(0).astype(int)
